@@ -1,0 +1,54 @@
+# SamAssist
+
+A personal Android voice assistant that listens in the background, reads what is on your screen, and controls your phone with spoken commands. Version 0.1 has **no LLM and no cloud calls**: speech recognition prefers offline mode and commands are matched with simple rules.
+
+## Build and run
+
+1. Open the `SamAssist` folder in Android Studio and let Gradle sync. (The Gradle wrapper isn't included; Android Studio uses its own Gradle if you choose that when prompted.)
+2. Connect a real Android phone (8.0 or newer) with USB debugging on, then press Run. Emulators handle microphone input poorly.
+3. To get an APK file: **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+
+## First-time setup on the phone
+
+1. Tap **Enable accessibility service** and switch on **SamAssist**.
+   - On Android 13+, a sideloaded app is blocked from this at first. Tap **Can't turn it on? Open app info**, open the three-dot menu, choose **Allow restricted settings**, then try again.
+2. Tap **Start listening** and allow the microphone (and notifications).
+3. For offline recognition, download your language in the Google app's offline speech settings. Without it, recognition may use the network.
+
+## Commands
+
+Always start with "Sam" (or "Hey Sam").
+
+| Say | Does |
+| --- | --- |
+| Sam, open YouTube | Launches the best-matching installed app |
+| Sam, go back / go home / recent apps | Back, home, recents |
+| Sam, open notifications | Pulls down the notification shade |
+| Sam, scroll down / scroll up | Scrolls the first scrollable area on screen |
+| Sam, read screen | Reads the visible text aloud (first 2000 characters) |
+| Sam, tap Search | Taps the element whose text or description matches |
+| Sam, type hello there | Types into the focused text box |
+| Sam, stop listening | Stops the service |
+
+## How it fits together
+
+- `SamAccessibilityService` reads the screen and performs taps, scrolls, typing and global actions.
+- `VoiceService` is the foreground service that listens, parses and speaks.
+- `CommandParser` turns text into a `Command`. Rules only, so it's easy to extend.
+- `AppLauncher` finds an installed app by its spoken name.
+- `Speaker` wraps Android's offline text-to-speech.
+- `MainActivity` is the setup screen.
+
+## Known limitations
+
+- Android's `SpeechRecognizer` restarts after every phrase, and some phones play a small sound each time.
+- It stops listening while it speaks, so you can't interrupt a long "read screen". Say "Sam, go home" after it finishes, or press Stop in the notification.
+- Password fields are skipped when reading the screen, but everything else visible is read aloud. Be careful in public.
+- Banking and some other apps block accessibility services from reading or tapping.
+- Google Play restricts non-accessibility uses of the accessibility API, so treat this as a personal sideloaded app.
+
+## Next steps
+
+1. **Continuous offline recognition:** replace `SpeechRecognizer` with Vosk or whisper.cpp to remove the restart gaps and sounds.
+2. **Wake word:** use Porcupine instead of requiring "Sam" in every sentence.
+3. **Local LLM:** the `Command.Unknown` branch in `VoiceService.execute` is the hook. Send the spoken text plus `readScreen()` output to an on-device model (MediaPipe LLM Inference, llama.cpp) and have it return one of the existing commands.
