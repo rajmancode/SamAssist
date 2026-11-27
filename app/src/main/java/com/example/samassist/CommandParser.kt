@@ -12,7 +12,8 @@ sealed class Command {
     object ScrollDown : Command()
     object ScrollUp : Command()
     object ReadScreen : Command()
-    data class Tap(val text: String) : Command()
+    /** [alternatives]: other ways the recogniser heard the target, tried if [text] isn't on screen. */
+    data class Tap(val text: String, val alternatives: List<String> = emptyList()) : Command()
     data class TypeText(val text: String) : Command()
     object StopListening : Command()
 

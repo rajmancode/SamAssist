@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SamAssist</string>
+    <string name="brand_name">RajmanTech</string>
     <string name="accessibility_description">Lets SamAssist read what is on screen and carry out your voice commands, such as opening apps, tapping, scrolling and going back. Everything is processed on your phone.</string>
     <string name="notification_channel_name">SamAssist listening</string>
     <string name="notification_title">SamAssist is listening</string>

@@ -30,6 +30,7 @@ class VoiceService : Service() {
 
         private const val CHANNEL_ID = "samassist_listening"
         private const val NOTIFICATION_ID = 1
+        private const val BEEP_WINDOW_MS = 700L
 
         @Volatile
         var running = false
@@ -39,10 +40,14 @@ class VoiceService : Service() {
     private val startRunnable = Runnable { startListening() }
     private var recognizer: SpeechRecognizer? = null
     private lateinit var speaker: Speaker
+    private lateinit var beeps: BeepSilencer
+    private val unmuteRunnable = Runnable { beeps.unmute() }
 
     override fun onCreate() {
         super.onCreate()
         running = true
+        beeps = BeepSilencer(this)
+        beeps.unmute() // anything left muted by a previous crash
         speaker = Speaker(this) { handler.post { scheduleListening(300) } }
     }
 
@@ -66,6 +71,7 @@ class VoiceService : Service() {
         handler.removeCallbacksAndMessages(null)
         recognizer?.destroy()
         recognizer = null
+        beeps.unmute()
         speaker.shutdown()
         super.onDestroy()
     }
@@ -137,15 +143,25 @@ class VoiceService : Service() {
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        // Silence the "bling" the recogniser plays as it starts; unmuted once it's listening.
+        handler.removeCallbacks(unmuteRunnable)
+        beeps.mute()
         recognizer?.startListening(intent)
     }
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) {
+            handler.removeCallbacks(unmuteRunnable)
+            handler.postDelayed(unmuteRunnable, BEEP_WINDOW_MS)
+        }
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+        override fun onEndOfSpeech() {
+            // Some recognisers beep again when you stop talking. Stays muted until the next restart.
+            handler.removeCallbacks(unmuteRunnable)
+            beeps.mute()
+        }
         override fun onPartialResults(partialResults: Bundle?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
@@ -156,6 +172,8 @@ class VoiceService : Service() {
         }
 
         override fun onError(error: Int) {
+            handler.removeCallbacks(unmuteRunnable)
+            handler.postDelayed(unmuteRunnable, BEEP_WINDOW_MS)
             when (error) {
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     Toast.makeText(
@@ -177,21 +195,32 @@ class VoiceService : Service() {
         sendBroadcast(Intent(BROADCAST_HEARD).setPackage(packageName).putExtra(EXTRA_TEXT, first))
 
         // The recogniser returns a few alternatives; use the first one that starts with "Sam".
-        for (candidate in candidates) {
-            val command = CommandParser.parse(candidate) ?: continue
+        val commands = candidates.mapNotNull { CommandParser.parse(it) }
+        val command = commands.firstOrNull() ?: return
+        if (command is Command.Tap) {
+            // Keep the other hearings of the tap target in case the first isn't on screen.
+            val others = commands.filterIsInstance<Command.Tap>().map { it.text }.distinct() - command.text
+            execute(command.copy(alternatives = others))
+        } else {
             execute(command)
-            return
         }
+    }
+
+    /** Speaks, making sure the beep silencer hasn't left the voice muted. */
+    private fun say(text: String) {
+        handler.removeCallbacks(unmuteRunnable)
+        beeps.unmute()
+        speaker.speak(text)
     }
 
     private fun execute(command: Command) {
         when (command) {
-            is Command.Ping -> speaker.speak("Yes?")
+            is Command.Ping -> say("Yes?")
             is Command.StopListening -> {
-                speaker.speak("Okay, stopping.")
+                say("Okay, stopping.")
                 handler.postDelayed({ stopSelf() }, 1500)
             }
-            is Command.Unknown -> speaker.speak("Sorry, I didn't understand ${command.heard}.")
+            is Command.Unknown -> say("Sorry, I didn't understand ${command.heard}.")
             else -> executeOnScreen(command)
         }
     }
@@ -199,14 +228,14 @@ class VoiceService : Service() {
     private fun executeOnScreen(command: Command) {
         val screen = SamAccessibilityService.instance
         if (screen == null) {
-            speaker.speak("Please turn on the SamAssist accessibility service first.")
+            say("Please turn on the SamAssist accessibility service first.")
             return
         }
 
         when (command) {
             is Command.OpenApp -> {
                 val label = screen.openApp(command.name)
-                speaker.speak(
+                say(
                     if (label != null) "Opening $label" else "I couldn't find an app called ${command.name}"
                 )
             }
@@ -214,16 +243,17 @@ class VoiceService : Service() {
             is Command.Home -> screen.goHome()
             is Command.Recents -> screen.showRecents()
             is Command.Notifications -> screen.showNotifications()
-            is Command.ScrollDown -> if (!screen.scroll(forward = true)) speaker.speak("Nothing to scroll.")
-            is Command.ScrollUp -> if (!screen.scroll(forward = false)) speaker.speak("Nothing to scroll.")
+            is Command.ScrollDown -> if (!screen.scroll(forward = true)) say("Nothing to scroll.")
+            is Command.ScrollUp -> if (!screen.scroll(forward = false)) say("Nothing to scroll.")
             is Command.ReadScreen -> {
                 val text = screen.readScreen()
-                speaker.speak(if (text.isBlank()) "I can't see any text on this screen." else text)
+                say(if (text.isBlank()) "I can't see any text on this screen." else text)
             }
-            is Command.Tap -> speaker.speak(
-                if (screen.tapText(command.text)) "Tapped ${command.text}" else "I couldn't find ${command.text} on screen."
-            )
-            is Command.TypeText -> speaker.speak(
+            is Command.Tap -> {
+                val tapped = screen.tapText(listOf(command.text) + command.alternatives)
+                say(if (tapped != null) "Tapped $tapped" else "I couldn't find ${command.text} on screen.")
+            }
+            is Command.TypeText -> say(
                 if (screen.typeText(command.text)) "Typed." else "Tap a text box first."
             )
             else -> Unit

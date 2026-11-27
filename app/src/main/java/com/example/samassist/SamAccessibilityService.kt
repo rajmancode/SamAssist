@@ -1,7 +1,10 @@
 package com.example.samassist
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -84,15 +87,77 @@ class SamAccessibilityService : AccessibilityService() {
 
     // ---- Interacting with the screen ------------------------------------------------------
 
-    /** Taps the first clickable element whose text or description contains [target]. */
-    fun tapText(target: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        for (node in root.findAccessibilityNodeInfosByText(target)) {
-            var n: AccessibilityNodeInfo? = node
-            while (n != null && !n.isClickable) n = n.parent
-            if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+    /**
+     * Taps the on-screen element that best matches what was said. [targets] are the recogniser's
+     * alternative hearings, best first; the first one that matches anything wins.
+     * Returns the label that was tapped, or null if nothing matched.
+     */
+    fun tapText(targets: List<String>): String? {
+        val nodes = visibleLabelledNodes()
+        for (target in targets) {
+            val hit = ScreenMatcher.best(target, nodes) ?: continue
+            if (click(hit.node)) return hit.label
+        }
+        return null
+    }
+
+    /** Every visible element with a text, description, hint or readable id, across all windows. */
+    private fun visibleLabelledNodes(): List<ScreenMatcher.Labelled> {
+        // The active app first, then other windows (keyboard, system bars, notification shade).
+        val active = rootInActiveWindow
+        val roots = buildList {
+            active?.let { add(it) }
+            windows.orEmpty().mapNotNull { it.root }.filter { it != active }.forEach { add(it) }
+        }
+        val out = ArrayList<ScreenMatcher.Labelled>()
+        roots.forEachIndexed { windowRank, root -> collectLabelled(root, windowRank, out) }
+        return out
+    }
+
+    private fun collectLabelled(
+        node: AccessibilityNodeInfo?, windowRank: Int, out: MutableList<ScreenMatcher.Labelled>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        val clickable = hasClickableSelfOrParent(node)
+        node.text?.toString()?.let { out += ScreenMatcher.Labelled(node, it, clickable, windowRank, 0) }
+        node.contentDescription?.toString()?.let { out += ScreenMatcher.Labelled(node, it, clickable, windowRank, 0) }
+        node.hintText?.toString()?.let { out += ScreenMatcher.Labelled(node, it, clickable, windowRank, 1) }
+        // "com.app:id/search_button" -> "search button", for icon buttons with no label.
+        node.viewIdResourceName?.substringAfter(":id/")?.replace('_', ' ')?.let {
+            out += ScreenMatcher.Labelled(node, it, clickable, windowRank, 2)
+        }
+        for (i in 0 until node.childCount) collectLabelled(node.getChild(i), windowRank, out)
+    }
+
+    private fun hasClickableSelfOrParent(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        while (n != null) {
+            if (n.isClickable) return true
+            n = n.parent
         }
         return false
+    }
+
+    /**
+     * Clicks through the accessibility API when the element (or a parent) says it's clickable.
+     * Otherwise, or if the app ignores that, taps the middle of the element like a finger would.
+     */
+    private fun click(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        while (n != null && !n.isClickable) n = n.parent
+        if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        return tapCentre(node)
+    }
+
+    private fun tapCentre(node: AccessibilityNodeInfo): Boolean {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .build()
+        return dispatchGesture(gesture, null, null)
     }
 
     fun scroll(forward: Boolean): Boolean {

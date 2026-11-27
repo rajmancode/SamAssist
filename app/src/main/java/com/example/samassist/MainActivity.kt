@@ -11,11 +11,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
+import android.widget.SeekBar
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.switchmaterial.SwitchMaterial
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
@@ -23,6 +28,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var lastHeardText: TextView
     private lateinit var listenButton: Button
+    private lateinit var voiceButton: Button
+
+    /** A separate TTS just for listing voices and previews on this screen. */
+    private var previewTts: TextToSpeech? = null
 
     private val heardReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -61,6 +70,134 @@ class MainActivity : AppCompatActivity() {
         listenButton.setOnClickListener {
             if (VoiceService.running) stopVoiceService() else requestPermissionsAndStart()
         }
+
+        setUpVoiceControls()
+        // If SamAssist was killed while the beep was muted, put the sound back.
+        if (!VoiceService.running) BeepSilencer.restoreLeftovers(this)
+    }
+
+    override fun onDestroy() {
+        previewTts?.shutdown()
+        previewTts = null
+        super.onDestroy()
+    }
+
+    // ---- Voice settings -------------------------------------------------------------------
+
+    private fun setUpVoiceControls() {
+        voiceButton = findViewById(R.id.voiceButton)
+        previewTts = TextToSpeech(applicationContext) { status ->
+            runOnUiThread {
+                if (status == TextToSpeech.SUCCESS) {
+                    voiceButton.isEnabled = true
+                    updateVoiceButton()
+                } else {
+                    voiceButton.text = "No text-to-speech engine found"
+                }
+            }
+        }
+        voiceButton.setOnClickListener { showVoicePicker() }
+
+        // Both sliders go from 0.5x to 2.0x in steps of 0.1.
+        bindSlider(R.id.rateSeek, R.id.rateLabel, "Speed", SamPrefs.speechRate(this)) {
+            SamPrefs.setSpeechRate(this, it)
+        }
+        bindSlider(R.id.pitchSeek, R.id.pitchLabel, "Pitch", SamPrefs.speechPitch(this)) {
+            SamPrefs.setSpeechPitch(this, it)
+        }
+
+        findViewById<Button>(R.id.moreVoicesButton).setOnClickListener { openTtsSettings() }
+
+        findViewById<SwitchMaterial>(R.id.silenceBeepSwitch).apply {
+            isChecked = SamPrefs.silenceBeep(this@MainActivity)
+            setOnCheckedChangeListener { _, on ->
+                SamPrefs.setSilenceBeep(this@MainActivity, on)
+                if (!on && !VoiceService.running) BeepSilencer.restoreLeftovers(this@MainActivity)
+            }
+        }
+    }
+
+    private fun bindSlider(seekId: Int, labelId: Int, name: String, initial: Float, save: (Float) -> Unit) {
+        val seek = findViewById<SeekBar>(seekId)
+        val label = findViewById<TextView>(labelId)
+        fun valueOf(progress: Int) = 0.5f + progress / 10f
+        fun show(v: Float) { label.text = "$name: ${"%.1f".format(v)}x" }
+        seek.progress = ((initial - 0.5f) * 10).toInt().coerceIn(0, seek.max)
+        show(initial)
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, progress: Int, fromUser: Boolean) = show(valueOf(progress))
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                save(valueOf(seek.progress))
+                preview()
+            }
+        })
+    }
+
+    private fun showVoicePicker() {
+        val tts = previewTts ?: return
+        val voices = Speaker.usableVoices(tts)
+        if (voices.isEmpty()) {
+            Toast.makeText(this, "No offline voices installed. Tap \"Get more voices\".", Toast.LENGTH_LONG).show()
+            return
+        }
+        val saved = SamPrefs.voiceName(this)
+        val names = listOf("Automatic (best quality)") + voices.mapIndexed { i, v -> describe(i, v) }
+        var choice = voices.indexOfFirst { it.name == saved }.let { if (it < 0) 0 else it + 1 }
+        val before = saved
+
+        AlertDialog.Builder(this)
+            .setTitle("Choose Sam's voice")
+            .setSingleChoiceItems(names.toTypedArray(), choice) { _, which ->
+                choice = which
+                SamPrefs.setVoiceName(this, if (which == 0) null else voices[which - 1].name)
+                preview()
+            }
+            .setPositiveButton("Use this voice") { _, _ -> updateVoiceButton() }
+            .setNegativeButton("Cancel") { _, _ ->
+                SamPrefs.setVoiceName(this, before)
+                updateVoiceButton()
+            }
+            .setOnCancelListener { SamPrefs.setVoiceName(this, before) }
+            .show()
+    }
+
+    private fun describe(index: Int, v: Voice): String {
+        val quality = when {
+            v.quality >= Voice.QUALITY_VERY_HIGH -> "very high quality"
+            v.quality >= Voice.QUALITY_HIGH -> "high quality"
+            else -> "normal quality"
+        }
+        val country = v.locale.displayCountry.ifEmpty { v.locale.displayLanguage }
+        return "Voice ${index + 1} · $country · $quality\n${v.name}"
+    }
+
+    private fun updateVoiceButton() {
+        val saved = SamPrefs.voiceName(this)
+        val tts = previewTts
+        val index = if (saved == null || tts == null) -1 else Speaker.usableVoices(tts).indexOfFirst { it.name == saved }
+        voiceButton.text = if (index < 0) "Voice: automatic (tap to change)" else "Voice ${index + 1} (tap to change)"
+    }
+
+    private fun preview() {
+        val tts = previewTts ?: return
+        Speaker.applySettings(tts, this)
+        tts.speak("Hi, I'm Sam. This is how I'll sound.", TextToSpeech.QUEUE_FLUSH, null, "preview")
+    }
+
+    private fun openTtsSettings() {
+        val intents = listOf(
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)
+        )
+        for (intent in intents) {
+            try {
+                startActivity(intent)
+                return
+            } catch (e: Exception) {
+            }
+        }
+        Toast.makeText(this, "Open Settings and search for \"text-to-speech\".", Toast.LENGTH_LONG).show()
     }
 
     override fun onStart() {
