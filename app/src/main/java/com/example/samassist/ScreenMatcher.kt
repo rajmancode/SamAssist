@@ -45,6 +45,19 @@ object ScreenMatcher {
         return Hit(best.second.node, best.second.label.trim())
     }
 
+    /** The [count] labels most like [spoken], to tell the user what Sam can see instead. */
+    fun closest(spoken: String, candidates: List<Labelled>, count: Int): List<String> {
+        val target = normalise(spoken).replace(" ", "")
+        return candidates.asSequence()
+            .filter { it.source == 0 }
+            .map { it.label.trim() }
+            .filter { it.length in 2..40 }
+            .distinct()
+            .sortedByDescending { similarity(target, normalise(it).replace(" ", "")) }
+            .take(count)
+            .toList()
+    }
+
     /** Lower is better; null means "not a match". */
     private fun score(target: String, label: String): Int? {
         if (label == target) return 0

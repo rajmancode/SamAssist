@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RajmanTech brand palette, the same as ScanIP (ui/theme/Theme.kt) and the logo. -->
+<resources>
+    <color name="brand_teal">#0D9488</color>
+    <color name="brand_teal_light">#2DD4BF</color>
+    <color name="brand_navy">#0F2A44</color>
+    <color name="brand_amber">#F59E0B</color>
+
+    <color name="bg">#FFFFFF</color>
+    <color name="surface_container">#F1F6F7</color>
+    <color name="on_bg">#0F2A44</color>
+    <color name="on_bg_muted">#4A5D70</color>
+    <color name="primary">#0D9488</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="primary_container">#CCF3EE</color>
+    <color name="on_primary_container">#00201C</color>
+    <color name="secondary">#0F2A44</color>
+    <color name="on_secondary">#FFFFFF</color>
+    <color name="tertiary">#B45309</color>
+</resources>

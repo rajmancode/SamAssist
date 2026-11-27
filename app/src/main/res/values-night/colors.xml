@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark theme: the navy background used by the other RajmanTech apps. -->
+<resources>
+    <color name="bg">#0B1724</color>
+    <color name="surface_container">#132233</color>
+    <color name="on_bg">#E3ECF4</color>
+    <color name="on_bg_muted">#9FB3C6</color>
+    <color name="primary">#2DD4BF</color>
+    <color name="on_primary">#003731</color>
+    <color name="primary_container">#0B5D56</color>
+    <color name="on_primary_container">#CCF3EE</color>
+    <color name="secondary">#A9C7E6</color>
+    <color name="on_secondary">#0F2A44</color>
+    <color name="tertiary">#F59E0B</color>
+</resources>

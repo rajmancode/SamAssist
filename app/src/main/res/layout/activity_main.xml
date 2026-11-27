@@ -97,23 +97,23 @@
 
         <Button
             android:id="@+id/moreVoicesButton"
-            style="@style/Widget.MaterialComponents.Button.TextButton"
+            style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:text="Get more voices or change voice engine" />
 
-        <com.google.android.material.switchmaterial.SwitchMaterial
+        <com.google.android.material.materialswitch.MaterialSwitch
             android:id="@+id/silenceBeepSwitch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="Silence the listening beep" />
+            android:text="Silence the listening beep (backup engine only)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Briefly mutes media and notification sounds each time Sam starts listening again."
+            android:text="Sam normally uses an offline engine that never beeps. If that can't start, it uses Google speech, which beeps; this mutes it briefly."
             android:textSize="12sp" />
 
         <TextView
@@ -129,7 +129,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:lineSpacingExtra="4dp"
-            android:text="• open &lt;app name&gt;\n• go back / go home / recent apps\n• open notifications\n• scroll down / scroll up\n• read screen\n• tap &lt;text on screen&gt;\n• type &lt;text&gt; (into the focused box)\n• stop listening" />
+            android:text="• open &lt;app name&gt;\n• tap &lt;text on screen&gt;\n• show numbers, then tap &lt;number&gt;\n• play / pause / next / previous\n• play &lt;something&gt; on YouTube (or Spotify)\n• volume up / volume down / mute\n• swipe up / down / left / right\n• scroll down / scroll up\n• go back / go home / recent apps\n• notifications / quick settings\n• search for &lt;something&gt;\n• flashlight on / off\n• set a timer for 5 minutes\n• what time is it / battery\n• take a screenshot / lock screen\n• read screen\n• type &lt;text&gt; (into the focused box)\n• stop (stops talking or pauses)\n• help / stop listening" />
 
         <TextView
             android:id="@+id/lastHeardText"

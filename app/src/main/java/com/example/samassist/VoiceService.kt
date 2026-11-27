@@ -19,7 +19,11 @@ import androidx.core.app.ServiceCompat
 
 /**
  * Foreground service that keeps listening for "Sam, <command>" and carries the command out
- * through [SamAccessibilityService]. Speech recognition prefers offline mode.
+ * through [SamAccessibilityService] and [PhoneActions].
+ *
+ * Listening uses Vosk ([VoskListener]): offline, continuous, no beeps. If Vosk can't start,
+ * it falls back to Android's SpeechRecognizer, which restarts after every phrase (and beeps,
+ * which [BeepSilencer] tries to hide).
  */
 class VoiceService : Service() {
 
@@ -34,21 +38,36 @@ class VoiceService : Service() {
 
         @Volatile
         var running = false
+
+        /** Shown on the setup screen. */
+        @Volatile
+        var engineStatus = "Not listening"
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val startRunnable = Runnable { startListening() }
-    private var recognizer: SpeechRecognizer? = null
     private lateinit var speaker: Speaker
+    private lateinit var phone: PhoneActions
+
+    private var vosk: VoskListener? = null
+
+    // Fallback engine (Android SpeechRecognizer)
+    private var useFallback = false
+    private val startRunnable = Runnable { startFallbackListening() }
+    private var recognizer: SpeechRecognizer? = null
     private lateinit var beeps: BeepSilencer
     private val unmuteRunnable = Runnable { beeps.unmute() }
 
     override fun onCreate() {
         super.onCreate()
         running = true
+        phone = PhoneActions(this)
         beeps = BeepSilencer(this)
         beeps.unmute() // anything left muted by a previous crash
-        speaker = Speaker(this) { handler.post { scheduleListening(300) } }
+        speaker = Speaker(
+            this,
+            onStarted = { vosk?.setPaused(true) }, // don't hear ourselves
+            onFinished = { handler.post { afterSpeaking() } }
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -60,7 +79,7 @@ class VoiceService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        scheduleListening(0)
+        if (vosk == null && !useFallback) startVosk()
         return START_NOT_STICKY
     }
 
@@ -68,11 +87,15 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         running = false
+        engineStatus = "Not listening"
         handler.removeCallbacksAndMessages(null)
+        vosk?.stop()
+        vosk = null
         recognizer?.destroy()
         recognizer = null
         beeps.unmute()
         speaker.shutdown()
+        SamAccessibilityService.instance?.hideNumbers()
         super.onDestroy()
     }
 
@@ -114,15 +137,49 @@ class VoiceService : Service() {
         }
     }
 
-    // ---- Listening ------------------------------------------------------------------------
+    // ---- Listening: Vosk (main engine) ----------------------------------------------------
+
+    private fun startVosk() {
+        engineStatus = "Loading offline speech (first time takes a few seconds)…"
+        vosk = VoskListener(
+            this,
+            onReady = {
+                engineStatus = "Offline, continuous (no beeps)"
+                Toast.makeText(this, "Sam is listening", Toast.LENGTH_SHORT).show()
+            },
+            onHeard = { handleHeard(it) },
+            onFailed = { reason ->
+                vosk?.stop()
+                vosk = null
+                if (!running) return@VoskListener
+                Toast.makeText(
+                    this, "Offline speech failed: $reason. Using Google speech instead.", Toast.LENGTH_LONG
+                ).show()
+                useFallback = true
+                scheduleListening(0)
+            }
+        ).also { it.start() }
+    }
+
+    private fun afterSpeaking() {
+        if (useFallback) {
+            scheduleListening(300)
+        } else {
+            // A short gap so the end of our own voice isn't picked up.
+            handler.postDelayed({ if (!speaker.isSpeaking) vosk?.setPaused(false) }, 400)
+        }
+    }
+
+    // ---- Listening: Android SpeechRecognizer (fallback) -----------------------------------
 
     private fun scheduleListening(delayMs: Long) {
         handler.removeCallbacks(startRunnable)
         handler.postDelayed(startRunnable, delayMs)
     }
 
-    private fun startListening() {
+    private fun startFallbackListening() {
         if (!running) return
+        engineStatus = "Google speech (restarts and may beep)"
         if (speaker.isSpeaking) {
             scheduleListening(1000) // wait until we've finished talking so we don't hear ourselves
             return
@@ -135,7 +192,7 @@ class VoiceService : Service() {
 
         recognizer?.destroy()
         recognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
-            it.setRecognitionListener(listener)
+            it.setRecognitionListener(fallbackListener)
         }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -149,7 +206,7 @@ class VoiceService : Service() {
         recognizer?.startListening(intent)
     }
 
-    private val listener = object : RecognitionListener {
+    private val fallbackListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             handler.removeCallbacks(unmuteRunnable)
             handler.postDelayed(unmuteRunnable, BEEP_WINDOW_MS)
@@ -158,7 +215,6 @@ class VoiceService : Service() {
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
-            // Some recognisers beep again when you stop talking. Stays muted until the next restart.
             handler.removeCallbacks(unmuteRunnable)
             beeps.mute()
         }
@@ -168,7 +224,7 @@ class VoiceService : Service() {
         override fun onResults(results: Bundle?) {
             val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             handleHeard(heard)
-            scheduleListening(300)
+            if (!speaker.isSpeaking) scheduleListening(300)
         }
 
         override fun onError(error: Int) {
@@ -216,11 +272,47 @@ class VoiceService : Service() {
     private fun execute(command: Command) {
         when (command) {
             is Command.Ping -> say("Yes?")
+            is Command.Help -> say(
+                "You can say: open an app. Tap, and the name of a button. Show numbers, then tap a number. " +
+                    "Play, pause, next, or previous. Play something on YouTube. Volume up or down. " +
+                    "Swipe up or down. Search for something. Flashlight on. Set a timer for 5 minutes. " +
+                    "What time is it. Battery. Read screen. Or stop listening."
+            )
             is Command.StopListening -> {
                 say("Okay, stopping.")
                 handler.postDelayed({ stopSelf() }, 1500)
             }
+            is Command.Stop -> if (speaker.isSpeaking) speaker.silence() else phone.media(MediaAction.PAUSE)
             is Command.Unknown -> say("Sorry, I didn't understand ${command.heard}.")
+
+            // Phone actions (no accessibility needed)
+            is Command.Media -> phone.media(command.action)
+            is Command.Volume -> phone.volume(command.action)
+            is Command.Flashlight -> if (!phone.flashlight(command.on)) say("I couldn't use the flashlight.")
+            is Command.Time -> say(phone.timeReport())
+            is Command.Date -> say(phone.dateReport())
+            is Command.Battery -> say(phone.batteryReport())
+            is Command.PlaySearch -> {
+                val where = when (command.app) {
+                    "spotify" -> "Spotify"
+                    "youtube music" -> "YouTube Music"
+                    else -> "YouTube"
+                }
+                if (launchFirst(phone.playSearchIntents(command.query, command.app))) {
+                    if (where == "YouTube") say("Here's ${command.query} on YouTube. Say tap, and a title, or show numbers.")
+                } else {
+                    say("I couldn't open $where.")
+                }
+            }
+            is Command.WebSearch ->
+                if (!launchFirst(phone.webSearchIntents(command.query))) say("I couldn't open a browser.")
+            is Command.Timer -> {
+                if (launchFirst(listOf(phone.timerIntent(command.seconds)))) {
+                    say("Timer set for ${describeDuration(command.seconds)}.")
+                } else {
+                    say("I couldn't find a clock app for timers.")
+                }
+            }
             else -> executeOnScreen(command)
         }
     }
@@ -228,6 +320,11 @@ class VoiceService : Service() {
     private fun executeOnScreen(command: Command) {
         val screen = SamAccessibilityService.instance
         if (screen == null) {
+            // Play still works without the screen: just send the media key.
+            if (command is Command.Play) {
+                phone.play()
+                return
+            }
             say("Please turn on the SamAssist accessibility service first.")
             return
         }
@@ -235,23 +332,50 @@ class VoiceService : Service() {
         when (command) {
             is Command.OpenApp -> {
                 val label = screen.openApp(command.name)
-                say(
-                    if (label != null) "Opening $label" else "I couldn't find an app called ${command.name}"
-                )
+                say(if (label != null) "Opening $label" else "I couldn't find an app called ${command.name}")
             }
             is Command.Back -> screen.goBack()
             is Command.Home -> screen.goHome()
             is Command.Recents -> screen.showRecents()
             is Command.Notifications -> screen.showNotifications()
+            is Command.QuickSettings -> screen.showQuickSettings()
             is Command.ScrollDown -> if (!screen.scroll(forward = true)) say("Nothing to scroll.")
             is Command.ScrollUp -> if (!screen.scroll(forward = false)) say("Nothing to scroll.")
+            is Command.Swipe -> if (!screen.swipe(command.direction)) say(GESTURES_OFF)
+            is Command.Screenshot -> if (!screen.takeScreenshot()) say("I couldn't take a screenshot.")
+            is Command.LockScreen -> if (!screen.lockScreen()) say("I can't lock this phone.")
             is Command.ReadScreen -> {
                 val text = screen.readScreen()
                 say(if (text.isBlank()) "I can't see any text on this screen." else text)
             }
+            is Command.Play -> {
+                // On a paused video, press its Play button; otherwise resume whatever was playing.
+                if (!screen.tapPlayButton()) phone.play()
+            }
             is Command.Tap -> {
                 val tapped = screen.tapText(listOf(command.text) + command.alternatives)
-                say(if (tapped != null) "Tapped $tapped" else "I couldn't find ${command.text} on screen.")
+                if (tapped == null) {
+                    val near = screen.closestLabels(command.text)
+                    Toast.makeText(
+                        this,
+                        "Heard \"${command.text}\". Nothing matched." +
+                            if (near.isNotEmpty()) " Closest: ${near.joinToString(", ")}" else "",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    say("I couldn't find ${command.text}. Say show numbers, then tap a number.")
+                }
+            }
+            is Command.ShowNumbers -> {
+                val n = screen.showNumbers()
+                if (n == 0) say("I can't find anything to tap here.")
+            }
+            is Command.HideNumbers -> screen.hideNumbers()
+            is Command.TapNumber -> {
+                if (!screen.numbersShowing) {
+                    say("Say show numbers first.")
+                } else if (!screen.tapNumber(command.number)) {
+                    say("There's no number ${command.number}.")
+                }
             }
             is Command.TypeText -> say(
                 if (screen.typeText(command.text)) "Typed." else "Tap a text box first."
@@ -259,4 +383,31 @@ class VoiceService : Service() {
             else -> Unit
         }
     }
+
+    /** Starts the first intent some app can handle, through the accessibility service if possible. */
+    private fun launchFirst(intents: List<Intent>): Boolean {
+        val screen = SamAccessibilityService.instance
+        for (intent in intents) {
+            val ok = screen?.launch(intent) ?: try {
+                startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            } catch (e: Exception) {
+                false
+            }
+            if (ok) return true
+        }
+        return false
+    }
+
+    private fun describeDuration(seconds: Int): String {
+        fun unit(n: Int, name: String) = if (n == 1) "1 $name" else "$n ${name}s"
+        return when {
+            seconds % 3600 == 0 -> unit(seconds / 3600, "hour")
+            seconds % 60 == 0 -> unit(seconds / 60, "minute")
+            else -> unit(seconds, "second")
+        }
+    }
+
+    private val GESTURES_OFF =
+        "I couldn't swipe. Turn the SamAssist accessibility service off and on again, then try."
 }

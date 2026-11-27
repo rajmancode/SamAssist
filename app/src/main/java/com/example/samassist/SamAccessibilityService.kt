@@ -3,15 +3,28 @@ package com.example.samassist
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import android.widget.TextView
 
 /**
  * The "hands and eyes" of SamAssist. Once the user enables it in Android's accessibility
- * settings, it can read what is on screen and perform taps, scrolls and global actions.
+ * settings, it can read what is on screen and perform taps, swipes, scrolls and global actions.
  * [VoiceService] calls into it through [instance].
  */
 class SamAccessibilityService : AccessibilityService() {
@@ -21,7 +34,11 @@ class SamAccessibilityService : AccessibilityService() {
         var instance: SamAccessibilityService? = null
 
         private const val MAX_READ_CHARS = 2000
+        private const val MAX_NUMBERS = 99
+        private const val NUMBERS_TIMEOUT_MS = 30_000L
     }
+
+    private val handler = Handler(Looper.getMainLooper())
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -29,17 +46,29 @@ class SamAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        hideNumbers()
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        hideNumbers()
         instance = null
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Not needed: the screen is read on demand via rootInActiveWindow.
+        // Nothing to do per event; the screen is read on demand. Receiving events still matters:
+        // it keeps Android's cached copy of the screen fresh, so taps find what's there now.
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && overlay != null) {
+            // A new screen opened, so the numbers no longer point at the right things.
+            handler.postDelayed({
+                if (overlay != null) {
+                    hideNumbers()
+                    numbered = emptyList()
+                }
+            }, 300)
+        }
     }
 
     override fun onInterrupt() {}
@@ -50,6 +79,13 @@ class SamAccessibilityService : AccessibilityService() {
     fun goHome() = performGlobalAction(GLOBAL_ACTION_HOME)
     fun showRecents() = performGlobalAction(GLOBAL_ACTION_RECENTS)
     fun showNotifications() = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    fun showQuickSettings() = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+
+    fun takeScreenshot(): Boolean =
+        Build.VERSION.SDK_INT >= 28 && performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+
+    fun lockScreen(): Boolean =
+        Build.VERSION.SDK_INT >= 28 && performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
 
     /** Starts the best-matching installed app. Returns its name, or null if none matched. */
     fun openApp(spoken: String): String? {
@@ -61,6 +97,14 @@ class SamAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             null
         }
+    }
+
+    /** Starts any activity from here, which is allowed even while SamAssist is in the background. */
+    fun launch(intent: Intent): Boolean = try {
+        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (e: Exception) {
+        false
     }
 
     // ---- Reading the screen ---------------------------------------------------------------
@@ -85,7 +129,7 @@ class SamAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ---- Interacting with the screen ------------------------------------------------------
+    // ---- Tapping by name ------------------------------------------------------------------
 
     /**
      * Taps the on-screen element that best matches what was said. [targets] are the recogniser's
@@ -101,17 +145,34 @@ class SamAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /** Labels on screen closest to [target], for telling the user what Sam can see. */
+    fun closestLabels(target: String, count: Int = 3): List<String> =
+        ScreenMatcher.closest(target, visibleLabelledNodes(), count)
+
+    /** Presses a visible Play / Resume button, if there is one. */
+    fun tapPlayButton(): Boolean {
+        val nodes = visibleLabelledNodes().filter { it.source == 0 }
+        val play = nodes.firstOrNull {
+            val l = ScreenMatcher.normalise(it.label)
+            l == "play" || l == "play video" || l == "resume" || l.startsWith("play (") || l == "play button"
+        } ?: return false
+        return click(play.node)
+    }
+
     /** Every visible element with a text, description, hint or readable id, across all windows. */
     private fun visibleLabelledNodes(): List<ScreenMatcher.Labelled> {
-        // The active app first, then other windows (keyboard, system bars, notification shade).
+        val out = ArrayList<ScreenMatcher.Labelled>()
+        allRoots().forEachIndexed { windowRank, root -> collectLabelled(root, windowRank, out) }
+        return out
+    }
+
+    /** The app in front first, then other windows (keyboard, system bars, notification shade). */
+    private fun allRoots(): List<AccessibilityNodeInfo> {
         val active = rootInActiveWindow
-        val roots = buildList {
+        return buildList {
             active?.let { add(it) }
             windows.orEmpty().mapNotNull { it.root }.filter { it != active }.forEach { add(it) }
         }
-        val out = ArrayList<ScreenMatcher.Labelled>()
-        roots.forEachIndexed { windowRank, root -> collectLabelled(root, windowRank, out) }
-        return out
     }
 
     private fun collectLabelled(
@@ -139,36 +200,73 @@ class SamAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Clicks through the accessibility API when the element (or a parent) says it's clickable.
-     * Otherwise, or if the app ignores that, taps the middle of the element like a finger would.
+     * Taps the middle of the element, exactly like a finger. Many apps ignore the accessibility
+     * "click" request, but none can tell a real tap from this. Falls back to the click request
+     * if the tap can't be sent (e.g. the element has no size on screen).
      */
     private fun click(node: AccessibilityNodeInfo): Boolean {
+        node.refresh()
+        if (tapCentre(node)) return true
         var n: AccessibilityNodeInfo? = node
         while (n != null && !n.isClickable) n = n.parent
-        if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-        return tapCentre(node)
+        return n?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
     private fun tapCentre(node: AccessibilityNodeInfo): Boolean {
         val r = Rect()
         node.getBoundsInScreen(r)
-        if (r.isEmpty) return false
-        val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+        val screen = screenBounds()
+        if (!r.intersect(screen) || r.width() < 2 || r.height() < 2) return false
+        return tapAt(r.exactCenterX(), r.exactCenterY())
+    }
+
+    private fun tapAt(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
             .build()
         return dispatchGesture(gesture, null, null)
     }
 
+    private fun screenBounds(): Rect {
+        val m = resources.displayMetrics
+        return Rect(0, 0, m.widthPixels, m.heightPixels + navBarAllowance())
+    }
+
+    // Display metrics can exclude the navigation bar; allow a little extra at the bottom.
+    private fun navBarAllowance(): Int = (64 * resources.displayMetrics.density).toInt()
+
+    // ---- Swipes and scrolling -------------------------------------------------------------
+
+    /** Swipes like a finger. "Up" moves the content up (next item in Shorts, TikTok, Reels). */
+    fun swipe(direction: SwipeDirection): Boolean {
+        val m = resources.displayMetrics
+        val w = m.widthPixels.toFloat()
+        val h = m.heightPixels.toFloat()
+        val (x1, y1, x2, y2) = when (direction) {
+            SwipeDirection.UP -> listOf(w / 2, h * 0.75f, w / 2, h * 0.25f)
+            SwipeDirection.DOWN -> listOf(w / 2, h * 0.3f, w / 2, h * 0.8f)
+            SwipeDirection.LEFT -> listOf(w * 0.85f, h / 2, w * 0.15f, h / 2)
+            SwipeDirection.RIGHT -> listOf(w * 0.15f, h / 2, w * 0.85f, h / 2)
+        }
+        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 250))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
     fun scroll(forward: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val node = findScrollable(root) ?: return false
+        val root = rootInActiveWindow
+        val node = root?.let { findScrollable(it) }
         val action = if (forward) {
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         } else {
             AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         }
-        return node.performAction(action)
+        if (node != null && node.performAction(action)) return true
+        // Nothing reports itself as scrollable (common in games, web pages, custom lists): swipe.
+        return swipe(if (forward) SwipeDirection.UP else SwipeDirection.DOWN)
     }
 
     private fun findScrollable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -179,6 +277,125 @@ class SamAccessibilityService : AccessibilityService() {
         }
         return null
     }
+
+    // ---- Numbers overlay ("show numbers", then "tap 3") -----------------------------------
+
+    private var overlay: View? = null
+    private var numbered: List<AccessibilityNodeInfo> = emptyList()
+    private val hideRunnable = Runnable { hideNumbers() }
+
+    /** Puts a number on every tappable thing on screen. Returns how many were numbered. */
+    fun showNumbers(): Int {
+        hideNumbers()
+        val screen = screenBounds()
+        val found = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
+        for (root in allRoots()) collectClickable(root, screen, found)
+        // Top-to-bottom, left-to-right, so numbers read in a natural order.
+        val targets = found
+            .distinctBy { it.second.flattenToString() }
+            .sortedWith(compareBy({ it.second.top / 40 }, { it.second.left }))
+            .take(MAX_NUMBERS)
+        if (targets.isEmpty()) return 0
+
+        val wm = getSystemService(WindowManager::class.java)
+        val root = FrameLayout(this)
+        val density = resources.displayMetrics.density
+        targets.forEachIndexed { i, (_, r) ->
+            val label = TextView(this).apply {
+                text = (i + 1).toString()
+                setTextColor(Color.parseColor("#0F2A44"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = (22 * density).toInt()
+                setPadding((5 * density).toInt(), (1 * density).toInt(), (5 * density).toInt(), (1 * density).toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = 6 * density
+                    setColor(Color.parseColor("#F59E0B"))
+                    setStroke((1.5f * density).toInt(), Color.WHITE)
+                }
+            }
+            root.addView(label, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = r.left
+                topMargin = r.top
+            })
+        }
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        try {
+            wm.addView(root, lp)
+        } catch (e: Exception) {
+            return 0
+        }
+        // If the overlay window doesn't start at the very top-left, shift the badges to match.
+        root.post {
+            val loc = IntArray(2)
+            root.getLocationOnScreen(loc)
+            if (loc[0] != 0 || loc[1] != 0) {
+                for (i in 0 until root.childCount) {
+                    val p = root.getChildAt(i).layoutParams as FrameLayout.LayoutParams
+                    p.leftMargin -= loc[0]
+                    p.topMargin -= loc[1]
+                }
+                root.requestLayout()
+            }
+        }
+        overlay = root
+        numbered = targets.map { it.first }
+        handler.postDelayed(hideRunnable, NUMBERS_TIMEOUT_MS)
+        return targets.size
+    }
+
+    private fun collectClickable(
+        node: AccessibilityNodeInfo?, screen: Rect, out: MutableList<Pair<AccessibilityNodeInfo, Rect>>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        if (node.isClickable || node.isCheckable || node.isEditable) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.intersect(screen) && r.width() > 8 && r.height() > 8) out += node to r
+        }
+        for (i in 0 until node.childCount) collectClickable(node.getChild(i), screen, out)
+    }
+
+    fun hideNumbers() {
+        handler.removeCallbacks(hideRunnable)
+        overlay?.let {
+            try {
+                getSystemService(WindowManager::class.java).removeView(it)
+            } catch (e: Exception) {
+            }
+        }
+        overlay = null
+    }
+
+    val numbersShowing: Boolean get() = overlay != null
+
+    /** Taps the element numbered [n] by [showNumbers]. */
+    fun tapNumber(n: Int): Boolean {
+        val node = numbered.getOrNull(n - 1) ?: return false
+        hideNumbers()
+        numbered = emptyList()
+        return click(node)
+    }
+
+    // ---- Typing ---------------------------------------------------------------------------
 
     /** Appends [text] to the text box that currently has input focus. */
     fun typeText(text: String): Boolean {

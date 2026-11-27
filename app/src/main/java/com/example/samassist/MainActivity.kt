@@ -20,7 +20,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import com.google.android.material.switchmaterial.SwitchMaterial
+import com.google.android.material.materialswitch.MaterialSwitch
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
@@ -108,7 +108,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.moreVoicesButton).setOnClickListener { openTtsSettings() }
 
-        findViewById<SwitchMaterial>(R.id.silenceBeepSwitch).apply {
+        findViewById<MaterialSwitch>(R.id.silenceBeepSwitch).apply {
             isChecked = SamPrefs.silenceBeep(this@MainActivity)
             setOnCheckedChangeListener { _, on ->
                 SamPrefs.setSilenceBeep(this@MainActivity, on)
@@ -142,7 +142,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val saved = SamPrefs.voiceName(this)
-        val names = listOf("Automatic (best quality)") + voices.mapIndexed { i, v -> describe(i, v) }
+        val names = listOf("Automatic (male voice if there is one)") + voices.mapIndexed { i, v -> describe(i, v) }
+        if (voices.none { Speaker.genderOf(it) == Speaker.Companion.Gender.MALE }) {
+            Toast.makeText(
+                this,
+                "No voice is marked as male. Preview them, or tap \"Get more voices\" and install Google's voices.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         var choice = voices.indexOfFirst { it.name == saved }.let { if (it < 0) 0 else it + 1 }
         val before = saved
 
@@ -169,7 +176,12 @@ class MainActivity : AppCompatActivity() {
             else -> "normal quality"
         }
         val country = v.locale.displayCountry.ifEmpty { v.locale.displayLanguage }
-        return "Voice ${index + 1} · $country · $quality\n${v.name}"
+        val gender = when (Speaker.genderOf(v)) {
+            Speaker.Companion.Gender.MALE -> "Male · "
+            Speaker.Companion.Gender.FEMALE -> "Female · "
+            else -> ""
+        }
+        return "Voice ${index + 1} · $gender$country · $quality\n${v.name}"
     }
 
     private fun updateVoiceButton() {
@@ -222,12 +234,14 @@ class MainActivity : AppCompatActivity() {
         val accessibilityOn = isAccessibilityEnabled()
         val listening = VoiceService.running
         statusText.text = "Accessibility service: ${if (accessibilityOn) "ON" else "OFF"}\n" +
-            "Listening: ${if (listening) "ON" else "OFF"}"
+            "Listening: ${if (listening) "ON" else "OFF"}" +
+            if (listening) "\nSpeech: ${VoiceService.engineStatus}" else ""
         listenButton.text = if (listening) "2. Stop listening" else "2. Start listening"
     }
 
     private fun refreshSoon() {
-        listenButton.postDelayed({ updateStatus() }, 500)
+        // The offline speech model takes a few seconds to load the first time, so check a few times.
+        for (delay in listOf(500L, 2000L, 5000L, 10000L)) listenButton.postDelayed({ updateStatus() }, delay)
     }
 
     private fun isAccessibilityEnabled(): Boolean {
