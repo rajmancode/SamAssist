@@ -69,6 +69,12 @@ object CommandParser {
         RegexOption.IGNORE_CASE
     )
 
+    private val wakeRegex = Regex("^\\W*(?:(?:hey|hi|ok|okay)\\W+)?sam\\b\\W*(.*)$", RegexOption.IGNORE_CASE)
+
+    /** The words after "Sam", with their original capitalisation, for the AI. Null without the wake word. */
+    fun requestAfterWake(raw: String): String? =
+        wakeRegex.find(raw.trim())?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
     fun parse(raw: String): Command? {
         typeRegex.find(raw.trim())?.let { return Command.TypeText(it.groupValues[1].trim()) }
 

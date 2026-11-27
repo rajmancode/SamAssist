@@ -7,3 +7,8 @@ captures/
 .externalNativeBuild/
 .cxx/
 dist/
+
+# Agent harness
+tools/agent-harness/.gradle/
+tools/agent-harness/build/
+*.litertlm

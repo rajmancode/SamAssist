@@ -36,6 +36,7 @@ class SamAccessibilityService : AccessibilityService() {
         private const val MAX_READ_CHARS = 2000
         private const val MAX_NUMBERS = 99
         private const val NUMBERS_TIMEOUT_MS = 30_000L
+        private const val MAX_AI_ELEMENTS = 80
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -57,7 +58,13 @@ class SamAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /** When the screen last changed; used to wait until it settles after an action. */
+    @Volatile
+    var lastEventAt = 0L
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && event.packageName != packageName) lastEventAt = System.currentTimeMillis()
         // Nothing to do per event; the screen is read on demand. Receiving events still matters:
         // it keeps Android's cached copy of the screen fresh, so taps find what's there now.
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && overlay != null) {
@@ -204,7 +211,7 @@ class SamAccessibilityService : AccessibilityService() {
      * "click" request, but none can tell a real tap from this. Falls back to the click request
      * if the tap can't be sent (e.g. the element has no size on screen).
      */
-    private fun click(node: AccessibilityNodeInfo): Boolean {
+    fun click(node: AccessibilityNodeInfo): Boolean {
         node.refresh()
         if (tapCentre(node)) return true
         var n: AccessibilityNodeInfo? = node
@@ -393,6 +400,111 @@ class SamAccessibilityService : AccessibilityService() {
         hideNumbers()
         numbered = emptyList()
         return click(node)
+    }
+
+    // ---- For the AI ------------------------------------------------------------------------
+
+    /** Waits until nothing on screen has changed for [quietMs], at most [maxMs]. Call off the main thread. */
+    fun waitForQuiet(quietMs: Long = 500, maxMs: Long = 4000) {
+        val start = System.currentTimeMillis()
+        Thread.sleep(250)
+        while (System.currentTimeMillis() - start < maxMs) {
+            if (System.currentTimeMillis() - lastEventAt >= quietMs) return
+            Thread.sleep(100)
+        }
+    }
+
+    /** The app in front, as a list of labelled elements the AI can refer to by number. */
+    fun snapshot(): com.example.samassist.agent.ScreenSnapshot {
+        val root = rootInActiveWindow
+        val pkg = root?.packageName?.toString().orEmpty()
+        val appName = try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (e: Exception) {
+            pkg
+        }
+        val out = ArrayList<com.example.samassist.agent.ScreenElement>()
+        val screen = screenBounds()
+        // The app first; then the keyboard and system windows, which can matter too.
+        for (r in allRoots()) {
+            if (out.size >= MAX_AI_ELEMENTS) break
+            collectForAi(r, insideClickable = false, screen, out)
+        }
+        return com.example.samassist.agent.ScreenSnapshot(appName, out)
+    }
+
+    private fun collectForAi(
+        node: AccessibilityNodeInfo?, insideClickable: Boolean, screen: Rect,
+        out: MutableList<com.example.samassist.agent.ScreenElement>
+    ) {
+        if (node == null || !node.isVisibleToUser || out.size >= MAX_AI_ELEMENTS) return
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (!Rect.intersects(r, screen)) return
+
+        val own = (node.text?.toString()?.takeIf { it.isNotBlank() && !node.isPassword }
+            ?: node.contentDescription?.toString()?.takeIf { it.isNotBlank() })?.trim()
+        val actionable = node.isClickable || node.isCheckable || node.isEditable || node.isLongClickable
+        val kind = when {
+            node.isEditable -> "input"
+            node.isCheckable -> "toggle"
+            node.className?.contains("Button") == true || node.className?.contains("ImageView") == true -> "button"
+            actionable -> "item"
+            else -> "text"
+        }
+
+        if (actionable) {
+            // A tappable row usually has no text of its own; name it after the text inside it,
+            // e.g. a chat row becomes "Mum - See you Sunday - 09:12".
+            val label = when {
+                node.isEditable -> own ?: node.hintText?.toString() ?: idName(node) ?: "text box"
+                own != null -> own
+                else -> childTexts(node).joinToString(" - ").ifBlank { null } ?: idName(node)
+            }
+            if (label != null) {
+                val state = when {
+                    node.isCheckable -> if (node.isChecked) "on" else "off"
+                    node.isSelected -> "selected"
+                    else -> null
+                }
+                out += com.example.samassist.agent.ScreenElement(out.size + 1, label.take(100), kind, true, state, node)
+            }
+        } else if (own != null && !insideClickable) {
+            out += com.example.samassist.agent.ScreenElement(out.size + 1, own.take(200), "text", false, null, node)
+        }
+        for (i in 0 until node.childCount) {
+            collectForAi(node.getChild(i), insideClickable || actionable, screen, out)
+        }
+    }
+
+    private fun childTexts(node: AccessibilityNodeInfo, out: MutableList<String> = ArrayList(), depth: Int = 0): List<String> {
+        if (depth > 6 || out.size >= 4) return out
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            if (!c.isVisibleToUser) continue
+            (c.text?.toString() ?: c.contentDescription?.toString())?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                if (it !in out) out += it.take(60)
+            }
+            if (out.size >= 4) break
+            childTexts(c, out, depth + 1)
+        }
+        return out
+    }
+
+    private fun idName(node: AccessibilityNodeInfo): String? =
+        node.viewIdResourceName?.substringAfter(":id/")?.replace('_', ' ')?.takeIf { it.length > 1 }
+
+    /** Types into a specific text box (focusing it first), or the focused one if [node] is null. */
+    fun typeInto(node: AccessibilityNodeInfo?, text: String): Boolean {
+        val field = node?.also {
+            it.refresh()
+            it.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (!it.isFocused) click(it)
+        } ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     // ---- Typing ---------------------------------------------------------------------------

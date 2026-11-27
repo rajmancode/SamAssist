@@ -1,12 +1,27 @@
 # SamAssist
 
-A personal Android voice assistant that listens in the background, reads what is on your screen, and controls your phone with spoken commands. It has **no LLM and no cloud calls**: speech is recognised offline with [Vosk](https://alphacephei.com/vosk/) and commands are matched with simple rules. *A RajmanTech app.*
+A personal Android voice assistant that listens in the background, reads what is on your screen, and controls your phone with spoken commands. Everything runs **on the phone**: speech is recognised offline with [Vosk](https://alphacephei.com/vosk/), simple commands are matched instantly with rules, and anything else goes to an on-device AI (Google's Gemma 4 via [LiteRT-LM](https://ai.google.dev/edge/litert-lm/overview)) that reads the screen and acts step by step. The only download is the AI model, once. *A RajmanTech app.*
+
+Needs a 64-bit phone with Android 8 or newer; 8 GB of RAM is recommended for the AI.
 
 ## Build and run
 
 1. Open the `SamAssist` folder in Android Studio and let Gradle sync. The first build downloads the offline speech model (about 40 MB) from alphacephei.com. (The Gradle wrapper isn't included; Android Studio uses its own Gradle if you choose that when prompted.)
 2. Connect a real Android phone (8.0 or newer) with USB debugging on, then press Run. Emulators handle microphone input poorly.
 3. To get an APK file: **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+
+## The AI brain
+
+Download it from the Home screen (Gemma 4 E2B, 2.6 GB, Wi-Fi only) or choose the larger E4B in Settings. Once loaded, Sam can:
+
+- understand requests in your own words ("turn it up a bit and skip this song")
+- do multi-step tasks ("message Mum on WhatsApp saying I'm on my way"): it reads the screen, acts, looks again, until done
+- answer questions about the screen ("what does this page say about delivery?") or in general
+- follow up ("no, the other one")
+
+It asks out loud before tapping anything like Send, Pay, Buy, Delete or Call; answer "yes" or "no". Say "Sam, stop" to cancel.
+
+The agent code (`app/src/main/java/com/example/samassist/agent`) has no Android dependencies, so `tools/agent-harness` runs it on a desktop against fake screens with the same model, for testing prompt changes.
 
 ## First-time setup on the phone
 
@@ -48,6 +63,8 @@ Always start with "Sam" (or "Hey Sam"). Say "Sam, help" to hear the list.
 - `VoskListener` does continuous offline recognition. If it can't start, `VoiceService` falls back to Android's `SpeechRecognizer` (which restarts after every phrase and beeps; `BeepSilencer` mutes that briefly).
 - `ScreenMatcher` picks the on-screen element closest to what was said.
 - `PhoneActions` handles media keys, volume, the torch, timers and searches.
+- `agent/SamAgent` is the AI loop (tools in `agent/SamTools`); `ai/AiBrain` loads the model and runs requests; `ai/AndroidPhoneControl` connects it to the real screen; `ai/ModelManager` downloads models.
+- `ui/` is the Jetpack Compose interface (Home, Commands, Settings) in the RajmanTech theme. `ScreensScreenshotTest` renders the screens to `app/build/screenshots`.
 - `CommandParser` turns text into a `Command`. Rules only, so it's easy to extend.
 - `AppLauncher` finds an installed app by its spoken name.
 - `Speaker` wraps Android's offline text-to-speech, preferring a male voice; the setup screen has a voice picker, speed and pitch.
@@ -66,4 +83,4 @@ Always start with "Sam" (or "Hey Sam"). Say "Sam, help" to hear the list.
 ## Next steps
 
 1. **Wake word:** use Porcupine instead of requiring "Sam" in every sentence.
-2. **Local LLM:** the `Command.Unknown` branch in `VoiceService.execute` is the hook. Send the spoken text plus `readScreen()` output to an on-device model (MediaPipe LLM Inference, llama.cpp) and have it return one of the existing commands.
+2. **Screenshots for the AI:** Gemma 4 also understands images, so it could look at the screen as well as read it.

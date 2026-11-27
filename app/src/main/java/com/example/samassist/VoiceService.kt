@@ -16,6 +16,12 @@ import android.speech.SpeechRecognizer
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.example.samassist.AssistantState.Status
+import com.example.samassist.ai.AiBrain
+import com.example.samassist.ai.AndroidPhoneControl
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Foreground service that keeps listening for "Sam, <command>" and carries the command out
@@ -29,6 +35,8 @@ class VoiceService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.example.samassist.action.STOP"
+        /** A typed request from the app's screen, handled as if it was spoken after "Sam". */
+        const val ACTION_TEXT = "com.example.samassist.action.TEXT"
         const val BROADCAST_HEARD = "com.example.samassist.HEARD"
         const val EXTRA_TEXT = "text"
 
@@ -42,7 +50,24 @@ class VoiceService : Service() {
         /** Shown on the setup screen. */
         @Volatile
         var engineStatus = "Not listening"
+            set(value) {
+                field = value
+                AssistantState.setEngine(value)
+            }
+
+        private const val FOLLOW_UP_MS = 10_000L
+        private const val CONFIRM_TIMEOUT_S = 20L
     }
+
+    // ---- AI state ---------------------------------------------------------------------------
+    /** Set while the AI waits for a spoken yes/no. */
+    @Volatile
+    private var pendingConfirm: CountDownLatch? = null
+    @Volatile
+    private var confirmAnswer = false
+    /** Until when a reply without "Sam" still counts (after Sam asked a question). */
+    private var followUpUntil = 0L
+    private var toldAboutModel = false
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var speaker: Speaker
@@ -65,14 +90,23 @@ class VoiceService : Service() {
         beeps.unmute() // anything left muted by a previous crash
         speaker = Speaker(
             this,
-            onStarted = { vosk?.setPaused(true) }, // don't hear ourselves
+            onStarted = {
+                vosk?.setPaused(true) // don't hear ourselves
+                AssistantState.setStatus(Status.SPEAKING)
+            },
             onFinished = { handler.post { afterSpeaking() } }
         )
+        AssistantState.setStatus(Status.STARTING)
+        AiBrain.start(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_TEXT) {
+            intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { handleRequest(it, typed = true) }
             return START_NOT_STICKY
         }
         if (!startInForeground()) {
@@ -88,6 +122,9 @@ class VoiceService : Service() {
     override fun onDestroy() {
         running = false
         engineStatus = "Not listening"
+        AssistantState.setStatus(Status.OFF)
+        pendingConfirm?.countDown()
+        AiBrain.stop()
         handler.removeCallbacksAndMessages(null)
         vosk?.stop()
         vosk = null
@@ -145,6 +182,7 @@ class VoiceService : Service() {
             this,
             onReady = {
                 engineStatus = "Offline, continuous (no beeps)"
+                AssistantState.setStatus(Status.LISTENING)
                 Toast.makeText(this, "Sam is listening", Toast.LENGTH_SHORT).show()
             },
             onHeard = { handleHeard(it) },
@@ -162,6 +200,7 @@ class VoiceService : Service() {
     }
 
     private fun afterSpeaking() {
+        AssistantState.setStatus(if (AiBrain.isBusy) Status.THINKING else Status.LISTENING)
         if (useFallback) {
             scheduleListening(300)
         } else {
@@ -180,6 +219,7 @@ class VoiceService : Service() {
     private fun startFallbackListening() {
         if (!running) return
         engineStatus = "Google speech (restarts and may beep)"
+        if (AssistantState.status.value == Status.STARTING) AssistantState.setStatus(Status.LISTENING)
         if (speaker.isSpeaking) {
             scheduleListening(1000) // wait until we've finished talking so we don't hear ourselves
             return
@@ -250,20 +290,127 @@ class VoiceService : Service() {
         val first = candidates.firstOrNull() ?: return
         sendBroadcast(Intent(BROADCAST_HEARD).setPackage(packageName).putExtra(EXTRA_TEXT, first))
 
+        // The AI asked "Should I tap Send?": any reply counts, no "Sam" needed.
+        pendingConfirm?.let { latch ->
+            val answer = yesNo(candidates)
+            if (answer != null) {
+                confirmAnswer = answer
+                latch.countDown()
+            }
+            return
+        }
+
         // The recogniser returns a few alternatives; use the first one that starts with "Sam".
         val commands = candidates.mapNotNull { CommandParser.parse(it) }
-        val command = commands.firstOrNull() ?: return
+        val command = commands.firstOrNull()
+        if (command == null) {
+            // Straight after Sam asked something, the answer doesn't need "Sam" in front.
+            if (System.currentTimeMillis() < followUpUntil && AiBrain.isReady) {
+                followUpUntil = 0
+                askAi(first)
+            }
+            return
+        }
+        val request = candidates.firstNotNullOfOrNull { CommandParser.requestAfterWake(it) } ?: first
         if (command is Command.Tap) {
             // Keep the other hearings of the tap target in case the first isn't on screen.
             val others = commands.filterIsInstance<Command.Tap>().map { it.text }.distinct() - command.text
-            execute(command.copy(alternatives = others))
+            route(command.copy(alternatives = others), request)
         } else {
-            execute(command)
+            route(command, request)
         }
+    }
+
+    /** A request typed in the app, or spoken: anything not a simple command goes to the AI. */
+    private fun handleRequest(text: String, typed: Boolean) {
+        val command = CommandParser.parse("sam $text") ?: Command.Unknown(text)
+        route(command, text, typed)
+    }
+
+    /**
+     * Simple, fixed commands run instantly. Anything else — and taps that can't find their
+     * target — goes to the AI if it's ready.
+     */
+    private fun route(command: Command, request: String, typed: Boolean = false) {
+        if (AiBrain.isBusy) {
+            when (command) {
+                is Command.Stop, is Command.StopListening -> {
+                    AiBrain.cancel()
+                    if (command is Command.StopListening) execute(command) else say("Okay, stopped.")
+                }
+                else -> say("Hang on, I'm still working on the last thing. Say Sam, stop to cancel it.")
+            }
+            return
+        }
+        val aiReady = AiBrain.isReady
+        val goesToAi = aiReady && when (command) {
+            is Command.Unknown, is Command.PlaySearch, is Command.WebSearch -> true
+            is Command.OpenApp -> com.example.samassist.AppLauncher.find(this, command.name) == null
+            else -> false
+        }
+        if (goesToAi) {
+            askAi(request)
+            return
+        }
+        val id = AssistantState.addHeard(if (typed) request else "Sam, $request")
+        lastLogId = id
+        lastSaid = null
+        execute(command)
+        AssistantState.complete(id, lastSaid ?: describeDone(command))
+    }
+
+    private var lastLogId = 0L
+    private var lastSaid: String? = null
+
+    private fun askAi(request: String) {
+        val id = AssistantState.addHeard(request, viaAi = true, pending = true)
+        AssistantState.setStatus(Status.THINKING)
+        val control = AndroidPhoneControl(phone, ::askYesNo)
+        AiBrain.run(request, control) { result, error ->
+            handler.post {
+                val reply = result?.reply ?: error ?: "Done."
+                AssistantState.complete(id, reply, result?.steps.orEmpty(), viaAi = true)
+                say(reply)
+                if (reply.trimEnd().endsWith("?")) followUpUntil = System.currentTimeMillis() + FOLLOW_UP_MS
+            }
+        }
+    }
+
+    /** Called on the AI's thread: asks out loud and waits for "yes" or "no". */
+    private fun askYesNo(question: String): Boolean {
+        val latch = CountDownLatch(1)
+        confirmAnswer = false
+        pendingConfirm = latch
+        handler.post {
+            say(question)
+            AssistantState.setStatus(Status.LISTENING)
+        }
+        val answered = latch.await(CONFIRM_TIMEOUT_S, TimeUnit.SECONDS)
+        pendingConfirm = null
+        handler.post { AssistantState.setStatus(Status.THINKING) }
+        return answered && confirmAnswer
+    }
+
+    private fun yesNo(candidates: List<String>): Boolean? {
+        for (c in candidates) {
+            val t = " " + c.lowercase(Locale.ROOT).replace(Regex("[^a-z' ]"), " ") + " "
+            if (Regex(" (no|nope|don't|do not|cancel|stop|wait|never mind) ").containsMatchIn(t)) return false
+            if (Regex(" (yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|send it|please do|correct|right) ").containsMatchIn(t)) return true
+        }
+        return null
+    }
+
+    private fun describeDone(command: Command): String? = when (command) {
+        is Command.Media, is Command.Play, is Command.Volume, is Command.Back, is Command.Home,
+        is Command.Recents, is Command.Notifications, is Command.QuickSettings, is Command.ScrollDown,
+        is Command.ScrollUp, is Command.Swipe, is Command.ShowNumbers, is Command.HideNumbers,
+        is Command.TapNumber, is Command.Stop -> "Done."
+        else -> null
     }
 
     /** Speaks, making sure the beep silencer hasn't left the voice muted. */
     private fun say(text: String) {
+        lastSaid = text
         handler.removeCallbacks(unmuteRunnable)
         beeps.unmute()
         speaker.speak(text)
@@ -282,8 +429,17 @@ class VoiceService : Service() {
                 say("Okay, stopping.")
                 handler.postDelayed({ stopSelf() }, 1500)
             }
-            is Command.Stop -> if (speaker.isSpeaking) speaker.silence() else phone.media(MediaAction.PAUSE)
-            is Command.Unknown -> say("Sorry, I didn't understand ${command.heard}.")
+            is Command.Stop -> {
+                AiBrain.cancel()
+                if (speaker.isSpeaking) speaker.silence() else phone.media(MediaAction.PAUSE)
+            }
+            is Command.Unknown -> {
+                val hint = if (!toldAboutModel && AiBrain.state.value is AiBrain.State.NoModel) {
+                    toldAboutModel = true
+                    " Download my AI brain in the SamAssist app and I'll understand much more."
+                } else ""
+                say("Sorry, I didn't understand ${command.heard}.$hint")
+            }
 
             // Phone actions (no accessibility needed)
             is Command.Media -> phone.media(command.action)
@@ -354,7 +510,11 @@ class VoiceService : Service() {
             }
             is Command.Tap -> {
                 val tapped = screen.tapText(listOf(command.text) + command.alternatives)
-                if (tapped == null) {
+                if (tapped == null && AiBrain.isReady) {
+                    // Let the AI look at the screen and work out what was meant.
+                    AssistantState.complete(lastLogId, "Handing over to the AI…")
+                    askAi("tap ${command.text}")
+                } else if (tapped == null) {
                     val near = screen.closestLabels(command.text)
                     Toast.makeText(
                         this,

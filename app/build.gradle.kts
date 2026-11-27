@@ -1,6 +1,9 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // Offline speech model (Vosk): see downloadVoskModel at the bottom.
@@ -9,18 +12,18 @@ val voskAssetsDir = layout.buildDirectory.dir("generated/vosk-assets")
 
 android {
     namespace = "com.example.samassist"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.example.samassist"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
 
-        // Vosk ships native code; phones are ARM, so leave out the x86 builds (saves ~20 MB).
+        // The on-device AI (LiteRT-LM) only ships 64-bit ARM code, so that's the only build.
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -45,12 +48,31 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { it.systemProperty("roborazzi.test.record", "true") }
+        }
+    }
+
+    packaging {
+        // Native libraries are memory-mapped straight from the APK.
+        jniLibs.useLegacyPackaging = false
     }
 
     // The offline speech model is downloaded at build time (see downloadVoskModel below).
     sourceSets["main"].assets.srcDir(voskAssetsDir)
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
 }
 
 // ---- Offline speech model (Vosk) ------------------------------------------------------------
@@ -86,9 +108,21 @@ fun File.readTextOrNull(): String? = if (exists()) readText().trim() else null
 tasks.named("preBuild") { dependsOn(downloadVoskModel) }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("com.google.android.material:material:1.13.0")
+
+    // UI (Jetpack Compose, like ScanIP)
+    implementation(platform("androidx.compose:compose-bom:2025.12.01"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
+
+    // On-device AI (Gemma 4 via LiteRT-LM)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     // Offline, continuous speech recognition (no restart beeps)
     implementation("com.alphacephei:vosk-android:0.3.75") {
@@ -97,4 +131,11 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.18.1@aar")
 
     testImplementation("junit:junit:4.13.2")
+
+    // Screenshots of the screens on the desktop (no phone needed): ./gradlew testDebugUnitTest
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.79.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.79.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

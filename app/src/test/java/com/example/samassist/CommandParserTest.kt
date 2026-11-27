@@ -77,6 +77,13 @@ class CommandParserTest {
         assertEquals(Command.OpenApp("whatsapp"), p("sam can you please open whatsapp please"))
     }
 
+    @Test fun requestForAi() {
+        assertEquals("Message Mum saying I'm late", CommandParser.requestAfterWake("Hey Sam, Message Mum saying I'm late"))
+        assertEquals("turn on dark mode", CommandParser.requestAfterWake("sam turn on dark mode"))
+        assertNull(CommandParser.requestAfterWake("samsung is a brand"))
+        assertNull(CommandParser.requestAfterWake("open youtube"))
+    }
+
     @Test fun typing() {
         assertEquals(Command.TypeText("Hello there!"), p("Sam, type Hello there!"))
     }
